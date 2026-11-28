@@ -1,80 +1,79 @@
-# Diff Speed v2 — LIS-guided banded Myers (exact)
+# Diff Speed v2 — Round 2 (streaming rewrite)
 
-[![make.fun](https://make.fun/badge/competition/diff-speed-01-run-20261126)](https://make.fun/c/diff-speed-01-run-20261126)
-[![make.fun](https://make.fun/badge/entries/diff-speed-01-run-20261126)](https://make.fun/c/diff-speed-01-run-20261126)
-[![make.fun](https://make.fun/badge/results/diff-speed-01-run-20261126)](https://make.fun/c/diff-speed-01-run-20261126)
+Single-pass streaming solver for the make.fun `diff-speed-01-run-20261126`
+competition. One WASM call solves the whole input: the driver hands over
+the raw `cases.json` bytes and gets the `answers.json` bytes back.
 
-Entry for [diff-speed-01-run-20261126](https://make.fun/c/diff-speed-01-run-20261126)
-("Diff two texts faster"). The answer is byte-identical to makefun-diff
-1.0.0's greedy Myers on every case, and much faster than the house
-baseline's plain O(D^2) search.
+## How it works
 
-## The idea
+- **No `JSON.parse`, no `JSON.stringify`, no `TextEncoder`/`TextDecoder`.**
+  A SIMD-assisted scanner finds each case's `old`/`new` string spans in
+  the raw JSON; the unescaper splits lines and folds the FxHash in the
+  same pass; the patch is emitted straight into the output buffer with
+  JSON escaping on the fly.
+- **Exact diff.** Lines split on `\n` only (a line's length includes its
+  trailing `\n`); common prefix/suffix trimmed; a LIS guide (unique-line
+  anchors + exact LIS inside each gap) steers a banded forward greedy
+  Myers search (deletion wins ties, no diagonal pruning — the house
+  greedy order). Band ladder 16 → 64 → 256 → full, certified by the
+  backtracked path's max diagonal deviation from the guide, and the kept
+  pairs are re-verified byte-for-byte before the patch is emitted.
+- **Fixed memory.** One 64 MB WASM memory, fixed regions, a bump arena
+  reset per case; the guide hash table is generation-stamped and never
+  re-zeroed. No per-case allocation from the host, no memory growth in
+  the hot path.
 
-The house greedy Myers walks diagonals from (0,0); the first path to the
-far corner wins, deletions winning ties. A longest-increasing-subsequence
-(LIS) over the lines the two texts share gives a guide alignment that
-stays within a few diagonals of that greedy path: the deviation is bounded
-by local ambiguity (a moved block is at most 30 lines, a repeated run
-grows by at most a few copies). So a band of half-width 16 around the
-guide contains the true greedy path, and searching only that band costs
-O(D*W) instead of O(D^2) — roughly 30–60x fewer cell visits.
+## Validation (28 Nov 2026)
 
-The guide itself is cheap: unique lines (appearing exactly once on each
-side) give anchors via LIS, and each gap between anchors is filled with
-an exact LIS over the matching pairs inside that small rectangle. The
-result is a maximum matching, so its edit distance D equals the true one.
+- Byte-identical on **104/104** cases: 4 practice + 32 generated from 8
+  other drand rounds + 68 small random/edge cases (vs the kit baseline).
+- Byte-identical output across two runs (determinism), also from a
+  different working directory.
 
-A certificate guards the band: after the backtrack, the maximum diagonal
-deviation of the found path against the guide must be at most W-3, and
-the found distance must equal the guide's. If the certificate fails, the
-width widens (16 → 64 → 256) and finally a full Myers search runs, so an
-unverified answer is never returned. Every backtracked path is also
-re-verified byte-for-byte (a hash collision would be caught there).
+## Speed (local, 4 practice cases, Node 24, this VM)
 
-## Files
+- Fresh process, gross CPU ≈ 298 ms; null control (`node -e ''`) ≈ 100 ms;
+  **net ≈ 198 ms**. In-process phases: read ≈ 6 ms, WASM compile ≈ 4 ms,
+  `solveAll` ≈ 94–102 ms, write ≈ 1 ms.
+- Round 1 staging measured the same way: gross ≈ 445 ms, net ≈ 345 ms.
+  Round 2 is **≈ 1.7× faster (net)**.
+- **Not submitted.** The submit gate was net ≤ ~25 ms local (a real shot
+  at top-50); 198 ms is ~8× over it. This entry is a genuine improvement
+  over Round 1 but not a paid entry.
 
-- `main.ts` — the driver. Keeps the house contract: reads
-  `/input/cases.json`, answers each case alone with `run()` from
-  `solve.js`, writes `/output/answers.json`. Paths resolve from
-  `import.meta.url` or the `MAKEFUN_*` env dirs, never from
-  `process.cwd()`.
-- `solve.js` — per-case entry point. Receives the two already-decoded
-  strings, encodes them to UTF-8, hands them to the WASM solver, and
-  returns the patch string. JSON parsing stays in the driver (native,
-  fast).
-- `solver.ts` — the WASM source (AssemblyScript). Line split + FxHash,
-  exact prefix/suffix trim, cheap guide, banded forward Myers with
-  certificate + full fallback, exact verification, patch emission.
-- `solver.wasm` — compiled from `solver.ts` with
-  `asc --runtime stub --enable simd --optimize --noAssert`.
-  Zero imports, pure computation.
+## Round 1's 3× mystery — solved
 
-## Correctness
+The staging build was ~2× slower per `run()` than the prototype for the
+same algorithm. Two causes, both measured:
 
-Byte-identical to makefun-diff 1.0.0 on 104 cases: the 4 practice cases,
-68 small random cases, and 32 cases generated from 8 other public drand
-rounds with the competition's own generator. One wrong case would score
-zero, so the certificate + full fallback + exact verification are the
-point, not an ornament.
+1. **Quadratic `buildPatch` (the big one, ~90 ms of the gap).** The
+   Round 1 rewrite dropped the precomputed prefix-count arrays and
+   re-scanned the op stream from zero for every hunk — O(hunks × ops),
+   ~17M iterations per case. Fixed here with one prefix-count pass.
+2. **Measurement artifact.** The "81 ms vs 185 ms" headline compared
+   different things (in-process `run()`-only vs end-to-end). Measured
+   the same way (fresh process, end to end) the gap was ~270 ms vs
+   ~445 ms, not 3×.
 
-## Speed
-
-Local (this VM, CPU time, 4 practice cases): cold ~85 ms, warm ~40 ms
-per run, against v1's ~394 ms — about 5–6x faster. The server is roughly
-3.3x slower than this VM, so the projected server time is ~200,000 µs
-(rank roughly #150). That is well short of the top-50 pay line
-(32,900 µs, ~10 ms local), which would need a single-pass streaming
-design; this entry is a solid, correct improvement over v1, not a
-top-10 contender, and it is reported as such.
+A narrow band start (W=4/8) was also tried and **rejected**: with the
+max-deviation certificate it can certify a different minimal path in
+repeated-line regions (3 of 36 generated cases failed). The ladder
+starts at W=16, where the measured guide deviation (≤ 6) leaves margin.
 
 ## Build
 
 ```sh
-asc solver.ts --outFile solver.wasm --runtime stub \
-  --initialMemory 1024 --maximumMemory 8192 \
-  --enable simd --optimize --noAssert
+# AssemblyScript 0.27.35 (in diff-v2-asc/node_modules)
+asc solver.ts --outFile solver.wasm --optimize --runtime stub \
+  --enable simd --initialMemory 1024
 ```
 
-Then `node main.ts` with `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR`
-set (or `/input` and `/output` in the sandbox).
+Run locally:
+
+```sh
+MAKEFUN_INPUT_DIR=<dir with cases.json> \
+MAKEFUN_OUTPUT_DIR=<out dir> node main.ts
+```
+
+Repo ≤ 1 MiB. Entry point is `main.ts`; `solve.js` loads `solver.wasm`
+once (paths resolve from `import.meta.url`, never from `process.cwd()`).

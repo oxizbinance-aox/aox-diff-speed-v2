@@ -1,27 +1,29 @@
-// main.ts — Diff Speed v2 driver. Keeps the house driver's contract:
-// reads every case from /input/cases.json, answers each one alone with
-// run() from solve.js, and writes /output/answers.json in the cases' order.
-// All paths resolve from import.meta.url or the MAKEFUN_* env dirs — never
-// from process.cwd(), so the grader can run it from any working directory.
-import { readFileSync, writeFileSync } from 'node:fs';
+// main.ts — Diff Speed v2 Round 2 (streaming rewrite).
+//
+// Reads /input/cases.json (or $MAKEFUN_INPUT_DIR/cases.json outside a
+// container), solves every case in a single WASM call, and writes
+// /output/answers.json (or $MAKEFUN_OUTPUT_DIR/answers.json).
+// Paths resolve from the environment, never from process.cwd().
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { setFlagsFromString } from 'node:v8';
+import { solveAll } from './solve.js';
 
-// The house baseline runs with incremental marking off; keep the same flag
-// so the entry is measured on the same footing.
-setFlagsFromString('--no-incremental-marking');
+const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as {
-  run: (input: unknown) => unknown;
-};
-
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-const cases = JSON.parse(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')) as {
-  id: string;
-  input: unknown;
-}[];
-const answers: unknown[] = [];
-for (const c of cases) answers.push(run(c.input));
-writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+let casesBuf;
+try {
+  casesBuf = readFileSync(join(inputDir, 'cases.json'));
+} catch (err) {
+  console.error(`diff-speed-v2: cannot read ${join(inputDir, 'cases.json')}: ${err.message}`);
+  process.exit(1);
+}
+mkdirSync(outputDir, { recursive: true });
+let outBuf;
+try {
+  outBuf = solveAll(casesBuf);
+} catch (err) {
+  console.error(`diff-speed-v2: solve failed: ${err.message}`);
+  process.exit(1);
+}
+writeFileSync(join(outputDir, 'answers.json'), outBuf);
